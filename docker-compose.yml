@@ -1,0 +1,169 @@
+# Fuel price batch pipeline: all services run as isolated containers.
+# Start:  docker compose up -d --build      Stop: docker compose down
+# Scale:  docker compose up -d --scale spark-worker=3
+
+x-airflow-common: &airflow-common
+  build: ./airflow
+  image: fuel-pipeline/airflow:2.10.5
+  user: "${PIPELINE_UID}:0"
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@airflow-db:5432/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY}
+    AIRFLOW__WEBSERVER__WORKERS: "2"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    AIRFLOW_CONN_WAREHOUSE: postgres://${WAREHOUSE_ETL_USER}:${WAREHOUSE_ETL_PASSWORD}@warehouse:5432/${WAREHOUSE_DB}
+    SPARK_MASTER_URL: spark://spark-master:7077
+    LAKE_ROOT: /lake
+    INGESTION_URL: http://ingestion:8000
+    WAREHOUSE_JDBC_URL: jdbc:postgresql://warehouse:5432/${WAREHOUSE_DB}
+    WAREHOUSE_ETL_USER: ${WAREHOUSE_ETL_USER}
+    WAREHOUSE_ETL_PASSWORD: ${WAREHOUSE_ETL_PASSWORD}
+    PYSPARK_PYTHON: python3
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags:ro
+    - ./spark:/opt/pipeline:ro
+    - airflow-logs:/opt/airflow/logs
+    - lake:/lake
+
+services:
+  # ---------- Storage ----------
+  warehouse:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${WAREHOUSE_DB}
+      POSTGRES_USER: ${WAREHOUSE_ADMIN_USER}
+      POSTGRES_PASSWORD: ${WAREHOUSE_ADMIN_PASSWORD}
+      WAREHOUSE_ETL_USER: ${WAREHOUSE_ETL_USER}
+      WAREHOUSE_ETL_PASSWORD: ${WAREHOUSE_ETL_PASSWORD}
+      WAREHOUSE_READER_USER: ${WAREHOUSE_READER_USER}
+      WAREHOUSE_READER_PASSWORD: ${WAREHOUSE_READER_PASSWORD}
+    volumes:
+      - warehouse-data:/var/lib/postgresql/data
+      - ./warehouse/init:/docker-entrypoint-initdb.d:ro
+    ports: ["127.0.0.1:5433:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      retries: 10
+
+  airflow-db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD}
+    volumes: [airflow-db-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 10s
+      retries: 10
+
+  # ---------- Ingestion ----------
+  ingestion:
+    build: ./ingestion
+    image: fuel-pipeline/ingestion:1.0
+    restart: unless-stopped
+    user: "${PIPELINE_UID}:0"
+    environment:
+      SOURCE_FILE: /data/landing/${SOURCE_FILE_NAME}
+      LAKE_ROOT: /lake
+    volumes:
+      - ./data/landing:/data/landing:ro
+      - lake:/lake
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      retries: 5
+    depends_on:
+      airflow-init: {condition: service_completed_successfully}
+
+  # ---------- Processing ----------
+  spark-master:
+    image: apache/spark:3.5.6-scala2.12-java17-python3-ubuntu
+    restart: unless-stopped
+    hostname: spark-master
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+    ports: ["127.0.0.1:8081:8080"]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/spark-master/7077"]
+      start_period: 20s
+      interval: 15s
+      retries: 5
+
+  spark-worker:
+    image: apache/spark:3.5.6-scala2.12-java17-python3-ubuntu
+    restart: unless-stopped
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    environment:
+      SPARK_WORKER_CORES: "2"
+      SPARK_WORKER_MEMORY: 1536m
+      SPARK_WORKER_DIR: /tmp/spark-work
+    volumes: [lake:/lake]
+    deploy:
+      replicas: 2
+    depends_on:
+      spark-master: {condition: service_healthy}
+      airflow-init: {condition: service_completed_successfully}
+
+  # ---------- Orchestration ----------
+  airflow-init:
+    <<: *airflow-common
+    user: "0:0"
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -p /opt/airflow/logs /lake/bronze /lake/silver /lake/gold
+        chown -R ${PIPELINE_UID}:0 /opt/airflow/logs /lake
+        chmod -R g+rwX /lake
+        exec /entrypoint airflow version
+    environment:
+      <<: *airflow-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD}
+    depends_on:
+      airflow-db: {condition: service_healthy}
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    restart: unless-stopped
+    ports: ["127.0.0.1:8080:8080"]
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      retries: 5
+      start_period: 60s
+    depends_on:
+      airflow-init: {condition: service_completed_successfully}
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    hostname: airflow-scheduler   # Spark executors connect back to the driver here
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      retries: 5
+      start_period: 60s
+    depends_on:
+      airflow-init: {condition: service_completed_successfully}
+      warehouse: {condition: service_healthy}
+      ingestion: {condition: service_healthy}
+      spark-master: {condition: service_healthy}
+
+volumes:
+  lake:                # Parquet data lake: bronze / silver / gold
+  warehouse-data:
+  airflow-db-data:
+  airflow-logs:

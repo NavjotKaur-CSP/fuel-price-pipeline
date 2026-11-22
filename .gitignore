@@ -1,0 +1,10 @@
+# secrets
+.env
+# data: too large and licence forbids redistribution
+data/
+*.dta
+*.parquet
+# local clutter
+.DS_Store
+__pycache__/
+*.pyc
