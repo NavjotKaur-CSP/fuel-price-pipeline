@@ -7,8 +7,10 @@ so the call is idempotent and safe to retry.
 """
 import json
 import logging
+import multiprocessing as mp
 import os
 import shutil
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -51,7 +53,19 @@ def ingest(year: int, month: int):
         raise HTTPException(400, "year/month out of range")
     if not SOURCE_FILE.exists():
         raise HTTPException(500, f"source file missing: {SOURCE_FILE}")
+    # The work runs in a short-lived child process. Opening the .dta file makes pandas load
+    # the long-text (strL) table of the whole year, about 3 GB. Python does not give that
+    # memory back to the system, but a process that ends does, so the service drops back
+    # to its normal ~70 MB after every run.
+    with ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn")) as pool:
+        status, payload = pool.submit(_ingest_month, year, month).result()
+    if status != 200:
+        raise HTTPException(status, payload)
+    return payload
 
+
+def _ingest_month(year: int, month: int) -> tuple:
+    """Copy one month into bronze. Returns (http_status, manifest_or_error_text)."""
     period = f"{year:04d}-{month:02d}"
     target = LAKE_ROOT / "bronze" / "prices" / f"year={year:04d}" / f"month={month:02d}"
     staging = target.parent / f".staging-month={month:02d}"
@@ -67,7 +81,7 @@ def ingest(year: int, month: int):
                 missing = [c for c in EXPECTED_COLUMNS if c not in chunk.columns]
                 if missing:
                     shutil.rmtree(staging, ignore_errors=True)
-                    raise HTTPException(422, f"schema check failed, missing columns: {missing}")
+                    return 422, f"schema check failed, missing columns: {missing}"
             rows_read += len(chunk)
             month_rows = chunk[chunk["date"].astype(str).str.startswith(period)]
             if len(month_rows):
@@ -77,7 +91,7 @@ def ingest(year: int, month: int):
 
     if rows_written == 0:
         shutil.rmtree(staging, ignore_errors=True)
-        raise HTTPException(404, f"no rows for {period} in source file")
+        return 404, f"no rows for {period} in source file"
 
     # swap the finished month into place (replace any earlier run of the same month)
     shutil.rmtree(target, ignore_errors=True)
@@ -98,4 +112,4 @@ def ingest(year: int, month: int):
     manifest_dir.mkdir(parents=True, exist_ok=True)
     (manifest_dir / f"{period}.json").write_text(json.dumps(manifest, indent=2))
     log.info("ingested %s: %s rows in %s parts", period, rows_written, parts)
-    return manifest
+    return 200, manifest

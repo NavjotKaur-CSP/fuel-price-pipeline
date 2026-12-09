@@ -6,8 +6,8 @@ exec spark-submit \
   --name "$(basename "$1" .py)" \
   --conf spark.driver.host=airflow-scheduler \
   --conf spark.driver.bindAddress=0.0.0.0 \
-  --conf spark.driver.memory=1g \
-  --conf spark.executor.memory=1g \
+  --conf spark.driver.memory=768m \
+  --conf spark.executor.memory=768m \
   --conf spark.executor.cores=2 \
   --conf spark.sql.session.timeZone=Europe/Berlin \
   --conf spark.sql.shuffle.partitions=8 \

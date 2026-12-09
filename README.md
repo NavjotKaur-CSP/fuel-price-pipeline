@@ -35,7 +35,7 @@ The data is **not** in this repository: download it and put `2022-FY-combined.dt
 
 ## Run it
 
-Requirements: Docker Desktop (8 GB memory for Docker), ~10 GB free disk.
+Requirements: Docker Desktop with at least 6 GB memory for Docker (8 GB recommended), ~10 GB free disk.
 
 ```bash
 make env      # or: python3 scripts/make_env.py   -> creates .env with fresh passwords
@@ -81,6 +81,27 @@ Every row carries a `snapshot_id` (e.g. `2022Q3`) so models can be retrained on 
   (`year=/month=`); storage and compute are separate services.
 - **Maintainability:** one compose file, pinned image versions, configuration in `.env`,
   one small job per stage, web UIs for logs (Airflow, Spark).
+
+## Resource use
+
+Measured with `docker stats` on a MacBook Air (M4, 16 GB, 7.75 GB for Docker), before and
+after tuning in Phase 3:
+
+| | Before | After |
+|---|---|---|
+| All containers at rest | 2.4 GB | 1.8-2.0 GB |
+| Peak during the quarterly Spark job | 5.75 GB | 4.7 GB |
+| Ingestion service after a monthly run | 2.6 GB (kept) | 0.14 GB (released) |
+
+What changed:
+- Spark executor and driver memory 1 GB -> 768 MB; master/worker daemons capped at 256 MB.
+- Airflow web server runs one worker (single user).
+- Every container has a `mem_limit`, so one service cannot take all memory; Docker restarts
+  it if it goes over and Airflow retries the task.
+- Reading the yearly `.dta` file needs about 3 GB, because pandas loads the file's long-text
+  table for the whole year at once. The ingestion service therefore does the work in a
+  short-lived child process, so the memory is returned after every run.
+  With monthly source files this peak would be much smaller.
 
 ## Security, governance, data protection
 
